@@ -75,7 +75,7 @@
 <rect x="912" y="244" width="216" height="140" rx="28" fill="#fff" fill-opacity="0.035" stroke="#fff" stroke-opacity="0.15" stroke-width="1"/>
 <text x="934" y="278" font-family="'JetBrains Mono', monospace" font-size="13" font-weight="400" fill="#fff" fill-opacity="0.4" letter-spacing="1.3">04</text>
 <text x="964" y="278" font-family="'JetBrains Mono', monospace" font-size="13" font-weight="400" fill="#fff" fill-opacity="0.88" letter-spacing="1.3">PLAY LIVE</text>
-<text x="934" y="362" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="400" fill="#fff" fill-opacity="0.45" letter-spacing="1.05">STRENGTH 0 = MRT3_BASE</text>
+<text x="934" y="362" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="400" fill="#fff" fill-opacity="0.45" letter-spacing="1.05">LORA STRENGTH 0 TO 2</text>
 <line x1="938" y1="308" x2="1102" y2="308" stroke="#fff" stroke-opacity="0.25" stroke-width="2"/>
 <line x1="938" y1="308" x2="1020" y2="308" stroke="#2d5a3c" stroke-width="2"/>
 <line x1="938" y1="317" x2="938" y2="322" stroke="#fff" stroke-opacity="0.35" stroke-width="1"/>

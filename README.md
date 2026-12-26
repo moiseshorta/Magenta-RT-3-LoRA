@@ -1,4 +1,4 @@
-![Magenta RT 3 LoRA: prep stems into tokens, train LoRA adapters on a frozen mrt3_base, export an 8-bit realtime model, play it live with a LoRA strength from 0 to 2](docs/banner.png)
+![Magenta RT 3 LoRA: prep stems into tokens, train LoRA adapters on a frozen mrt3_base, export an 8-bit realtime model, play it live with a LoRA strength from 0 to 2](https://raw.githubusercontent.com/moiseshorta/Magenta-RT-3-LoRA/main/docs/banner.png)
 
 # Magenta RT 3 LoRA
 
@@ -13,7 +13,7 @@ you can change while it plays:
 
 | Strength | What you hear |
 |---|---|
-| 0 | the original model, exactly |
+| 0 | close to the original model |
 | between 0 and 1 | a blend of the original and the learned style |
 | 1 | the learned style |
 | above 1 | the learned style, exaggerated |
@@ -25,7 +25,8 @@ Everything runs on an Apple Silicon Mac. On an M4 Max, training on 19 songs took
 The model is made of 2.4 billion numbers, its weights. Training all of them takes a lot of memory
 and data. A LoRA (low-rank adaptation) keeps the original weights frozen and adds small extra
 matrices next to them: 19 million numbers here, under 1% of the model. Only these are trained.
-Since the original weights never change, turning the strength down to 0 gives back the original model.
+The strength scales these extra matrices while the model plays. One part of the LoRA stays at full
+strength, so 0 is close to the original model but not identical (see [limits](#limits)).
 
 ## How it works
 
@@ -128,6 +129,7 @@ the model plays well, so listen to the result too (step 4).
 | `--steps` | 1000 | Number of training steps. In the test run, 300 steps gave most of the improvement. |
 | `--rank` | 16 | Size of the LoRA. A bigger one can learn more but needs more data. |
 | `--val-songs` | 2 | Number of songs held out to measure progress. |
+| `--own-style` | 0 | Share of excerpts whose style prompt is their own clip instead of another one. On a DJ-mix test, 0.3 with strength 0.5 followed audio prompts more closely for melodic parts, but played less at strength 1. Experimental. |
 
 ## 3. Export
 
@@ -153,7 +155,7 @@ Use a held-out song to hear how the model handles music it did not train on.
 | Option | What it does |
 |---|---|
 | `--role` | The part to play. Default `drums`. |
-| `--prompt` | A text description of the style. Without one, the model sometimes stays silent at first. |
+| `--prompt` | The style: a text description, or an audio file (its first 10 seconds). Without one, the model sometimes stays silent at first. |
 | `--strength` | LoRA strength. Default 1. |
 | `--reference` | The real part over the same input. Prints a style similarity score (MusicCoCa, higher is closer). |
 | `--start`, `--seconds` | Which stretch of the input to use. Default: 30 seconds from 60 s in. |
@@ -164,14 +166,15 @@ The test data was 21 Kashmiri songs, each split by lalal.ai into two stems: the 
 of the band. The LoRA learned both directions. 19 songs were used for training and 2 were held out.
 1000 steps took 37 minutes on an M4 Max.
 
-Loss on the held-out songs for the exported model at each strength (lower is better):
+Loss on the held-out songs for the exported model at each strength (lower is better). These numbers
+come from an earlier export that left out the depth decoder's part of the LoRA; the current export
+keeps it, which on a second dataset recovered the full training gain:
 
 | Strength | 0 (original) | 0.25 | 0.5 | 0.75 | 1 | 1.5 | 2 |
 |---|---|---|---|---|---|---|---|
 | Loss | 4.27 | 3.97 | 3.91 | 3.89 | 3.90 | 3.96 | 4.08 |
 
-The loss is lowest between 0.5 and 1. During training it reached 3.70, but the export leaves out
-part of the LoRA (see [limits](#limits)).
+The loss is lowest between 0.5 and 1. During training it reached 3.70.
 
 Drums played over one held-out song, 30 seconds from 400 s in, with the prompt "kashmiri folk drums":
 
@@ -197,9 +200,10 @@ slice in a C++ program built on MLX, on the same Mac:
 
 ## Limits
 
-- The export leaves out part of the LoRA: the adapters on the depth decoder, the part of the model
-  that fills in the fine detail of each slice. They made each slice 5 ms slower, too slow for two
-  models at once. Without them, the test run's held-out loss is 3.90 instead of 3.70.
+- The strength does not reach the depth decoder, the part of the model that fills in the fine detail
+  of each slice. Its part of the LoRA is built into the exported model at full strength, because
+  adjusting it live made each slice 5 ms slower, too slow for two models at once. So strength 0 is
+  close to the original model but not the same.
 - Without a style prompt, the model sometimes stays silent at the start. Give it a text or audio prompt.
 - Apple Silicon Macs only, and tied to magenta-rt 3.0.0.
 - Tested on one collection of 21 songs.

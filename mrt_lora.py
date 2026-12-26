@@ -149,11 +149,12 @@ def load_data(folder, val_songs):
   return [e for e in ex if e['song'] not in val], [e for e in ex if e['song'] in val]
 
 
-def make_batch(examples, B, T, rng, offset=IO_OFFSET, dropout=True):
+def make_batch(examples, B, T, rng, offset=IO_OFFSET, dropout=True, own=0.0):
   """Encoder conditioning (B,T,24) and decoder targets (B,T,12), int32.
 
   Target frame s+t is conditioned on input frame s+t-offset, so the model keeps
-  the anticipation realtime playback relies on.
+  the anticipation realtime playback relies on. `own`: share of crops whose style
+  comes from their own clip instead of another one (train --own-style).
   """
   assert offset <= MAX_OFFSET
   w = np.maximum(0, [len(e['tgt']) - T - MAX_OFFSET - 2 * EDGE for e in examples]).astype(np.float64)
@@ -166,8 +167,13 @@ def make_batch(examples, B, T, rng, offset=IO_OFFSET, dropout=True):
       if active(e.get('act'), s, s + T) >= MIN_ACTIVE:
         break
     # Style from another playing clip of the same stem: what it sounds like, not the answer.
-    clips = e.get('clips') or [min((s + T // 2) // CLIP, len(e['sty']) - 1)]
-    sty = e['sty'][clips[rng.integers(len(clips))]] + TOK
+    # A share `own` of crops get their own clip (if it plays), so the prompt also says which of
+    # the stem's sounds to play. (The first run, own clip always and no MIN_ACTIVE, went silent.)
+    clip = min((s + T // 2) // CLIP, len(e['sty']) - 1)
+    clips = e.get('clips') or [clip]
+    if not (own and clip in clips and rng.random() < own):
+      clip = clips[rng.integers(len(clips))]
+    sty = e['sty'][clip] + TOK
     sty[STYLE_LEVELS:] = MASK
     drop = {k: dropout and rng.random() < p for k, p in DROP.items()}
     cond[b, :, :12] = MASK if drop['style'] else sty
@@ -551,11 +557,11 @@ def train(a):
       mx.save_safetensors(str(out / 'adapters.safetensors'), lora_params(net))
       (out / 'config.json').write_text(json.dumps(
           dict(base='mrt3_base', rank=a.rank, alpha=a.alpha, io_offset=IO_OFFSET, data=str(a.data),
-               steps=step, B=a.B, T=a.T, lr=a.lr, log=log), indent=1))
+               steps=step, B=a.B, T=a.T, lr=a.lr, own_style=a.own_style, log=log), indent=1))
       mx.clear_cache()
     if step == a.steps:
       break
-    cond, tgt = make_batch(train_ex, a.B, a.T, rng)
+    cond, tgt = make_batch(train_ex, a.B, a.T, rng, own=a.own_style)
     loss, grads = step_fn(cond, tgt)
     grads, _ = optim.clip_grad_norm(grads, 1.0)
     opt.update(net, grads)
@@ -587,12 +593,11 @@ def export(a):
     net = Net(sampler.depthformer)
     add_lora(net, cfg['rank'], cfg['alpha'] / cfg['rank'])
     net.update(tree_unflatten(list(adapters.items())))  # strict: adapters must match the model
-    # ponytail: depth decoder keeps base weights. Live, its 360 small branches per frame cost
-    # ~5 ms more per step (two models at once went over 40 ms); merged, strength 0 stopped being
-    # the base model. The knob scales the encoder + temporal decoder LoRA: 0 = mrt3_base exactly.
-    depth = net.decoder.depth_body
-    depth.update(tree_unflatten([(k, v * 0) for k, v in tree_flatten(depth.trainable_parameters())]))
-    merge_lora(depth)  # adds zeros: drops the depth LoRA, weights unchanged
+    # The depth decoder's LoRA is merged into its weights (then 8-bit with the rest): live, its
+    # 360 small branches per frame cost ~5 ms more per step (two models at once went over 40 ms);
+    # dropped, a fifth of the held-out gain went with it. The knob scales the encoder + temporal
+    # decoder LoRA, so strength 0 is mrt3_base with this LoRA's depth decoder.
+    merge_lora(net.decoder.depth_body)
 
   def quantize_then_lora(sampler, **kw):
     quantize(sampler, **kw)  # LoRALinear's base goes 8-bit with the rest; adapters stay bf16
@@ -632,7 +637,11 @@ def demo(a):
   for name in ('mrt3_base', a.name):
     m = MagentaRTSystemA2AMlxfn(size='mrt3_base', mlxfn_name=name, temperature=1.0, top_k=30,
                                 cfg_scales={'musiccoca': 1.4, 'audio': 0.6, 'role': 3.6}, dad_alpha=1.0)
-    style = m.embed_style(a.prompt, use_mapper=True) if a.prompt else None
+    style = None
+    if Path(a.prompt).is_file():  # audio prompt: its first 10 s (one MusicCoCa clip)
+      style = m.embed_style(audio.Waveform(load_audio(a.prompt)[:10 * SR], SR))
+    elif a.prompt:
+      style = m.embed_style(a.prompt, use_mapper=True)
     if 'lora_strength_state' in m.metadata:  # live-strength export: the strength rides in the state
       m._initial_state[int(m.metadata['lora_strength_state'])] = mx.array([a.strength], mx.float32)
     t0 = time.time()
@@ -666,6 +675,11 @@ def check(_):
     assert (inf == tf - IO_OFFSET).all() and (np.diff(tf) == 1).all()
     assert (cond[b, :, :STYLE_LEVELS] != MASK).all() and (cond[b, :, STYLE_LEVELS:12] == MASK).all()
     assert (cond[b, :, 20] == 1 + TOK).all() and (cond[b, :, 21:] == CFG_ONE).all()
+  for own, clips in ((0.0, [12]), (1.0, list(range(13)))):  # style: another playing clip, or the crop's own
+    cond, tgt = make_batch([dict(e, clips=clips)], 4, 50, np.random.default_rng(1), dropout=False, own=own)
+    for b in range(4):
+      s = tgt[b, 0, 0] + 1024 * tgt[b, 0, 1]
+      assert (cond[b, 0, 0] - TOK) // 12 == ((s + 25) // CLIP if own else 12)
   # model: tiny A2A with mrt3_base's module structure (2 layers per stack)
   net = load_net(tiny=True)
   c, t = make_batch([e], 2, 12, np.random.default_rng(2), dropout=False)
@@ -739,6 +753,8 @@ def main():
   s.add_argument('--val-batches', type=int, default=12)
   s.add_argument('--eval-every', type=int, default=100)
   s.add_argument('--dad-alpha', type=float, default=1.0, help='eval temporal dropout alpha (hello_a2a default: 1.0)')
+  s.add_argument('--own-style', type=float, default=0.0,
+                 help='share of crops whose style prompt is their own clip (default 0: always another clip)')
   s.add_argument('--seed', type=int, default=0)
   s.add_argument('--sweep', action='store_true', help='only measure base NLL vs input offset')
   s.set_defaults(fn=train)
@@ -751,7 +767,8 @@ def main():
   s.add_argument('input', help='input stem (wav) the model accompanies')
   s.add_argument('out', help='folder for <model>.wav and <model>_mix.wav')
   s.add_argument('--role', default='drums')
-  s.add_argument('--prompt', default='', help='text style prompt (default: none, style masked)')
+  s.add_argument('--prompt', default='', help='style prompt: text, or an audio file (its first 10 s). '
+                                              'Default: none, style masked')
   s.add_argument('--reference', default='', help='the real target stem: prints MusicCoCa cosine to it')
   s.add_argument('--strength', type=float, default=1.0, help='LoRA strength (0 = base model, 2 = double)')
   s.add_argument('--start', type=float, default=60.0)

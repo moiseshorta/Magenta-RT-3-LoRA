@@ -134,7 +134,8 @@ diagnostic that kept a second, random copy of the model alive while loading. Loa
 The graph therefore has `mrt3_base`'s inputs and outputs. Two hooks change what goes into it:
 
 1. After the weights load, the adapters are attached and loaded. Loading is strict: the adapters must
-   match the model. The depth decoder's adapters are zeroed and merged, which drops them.
+   match the model. The depth decoder's adapters are merged into its weights (see [speed](#speed)),
+   which are then quantized with the rest.
 2. After 8-bit quantization, `live_lora()` attaches the adapters to the quantized projections as an
    unmerged bf16 side branch. `live_strength()` wraps the step with one more state array, the strength.
    Each projection becomes `y = x·Q8(W) + strength · scale · (x·A)·B`.
@@ -143,12 +144,15 @@ Finally, `lora_strength_state: "0"` is added to the metadata of `<name>_state.sa
 `lora.json` (training config and final NLL) is written next to the model, marking the folder as a
 LoRA export.
 
-### Strength 0 is the base model
+### Strength 0
 
 The branch is computed in the projection's dtype (bf16). An fp32 branch promoted q, k, v and
 everything after them to fp32, which changed the base model's numbers even at strength 0. With the
-branch in bf16, strength 0 renders byte-identical to `mrt3_base`. `check` asserts this bit for bit on
-a bf16 tiny model, and fails if the branch is computed in fp32.
+branch in bf16, strength 0 adds exactly nothing. `check` asserts this bit for bit on a bf16 tiny
+model, and fails if the branch is computed in fp32.
+
+The depth decoder's adapters are merged, so the strength does not reach them: strength 0 is
+`mrt3_base` with this LoRA's depth decoder, not `mrt3_base` itself.
 
 ### Speed
 
@@ -159,13 +163,12 @@ Each branch sits on the step's critical path at batch 1. Three changes bring its
   (`x @ At.T`), MLX picks its row-parallel kernel (~7 µs).
 - In self-attention, q and kv share one down-projection (their A matrices concatenated).
   Zero-padded up-projections keep q, k and v contiguous.
-- The depth decoder has no branches. It runs 12 times per frame, so its adapters would add 360 small
-  branches per frame (6 layers × 5 projections × 12). Live, that cost 5 ms per step, and two models
-  running at once took 40.7 ms, over the 40 ms frame. Leaving them out costs part of the gain: on the
-  test run's held-out songs, NLL is 3.70 with the depth adapters and 3.90 without (base 4.27), and
-  the lowest NLL without them is at strength 0.75. Coarse RVQ levels keep most of their gain (level 0:
-  4.00 to 2.64, 2.42 as trained) and fine levels lose most of theirs (level 10: 4.97 to 4.81, 4.47 as
-  trained).
+- The depth decoder's adapters are merged instead of live. It runs 12 times per frame, so live
+  adapters would add 360 small branches per frame (6 layers × 5 projections × 12). Live, that cost
+  5 ms per step, and two models running at once took 40.7 ms, over the 40 ms frame. Merged, they cost
+  nothing, but the strength does not reach them. An earlier export dropped them instead and lost part
+  of the gain (test run: held-out NLL 3.90 instead of 3.70). Merged, a second dataset's 8-bit export
+  reached 3.775 at strength 0.75, against 3.785 in training.
 
 ## Realtime hosts
 
@@ -197,8 +200,9 @@ m._initial_state[int(m.metadata['lora_strength_state'])] = mx.array([0.5], mx.fl
 
 `python mrt_lora.py check` takes a few seconds. It checks:
 
-- Data alignment: target frame f sees input frame f−8, style levels 6–11 are masked, and the role and
-  CFG tokens are in place.
+- Data alignment: target frame f sees input frame f−8, style levels 6–11 are masked, the role and
+  CFG tokens are in place, and the style comes from another playing clip (with `--own-style`, from
+  the crop's own clip).
 - LoRA math, on a tiny A2A model with `mrt3_base`'s structure (2 layers per stack, 36 projections):
   a new adapter is the identity, a trained adapter changes the output, every adapter gets a gradient,
   and the merged model matches the unmerged one.
